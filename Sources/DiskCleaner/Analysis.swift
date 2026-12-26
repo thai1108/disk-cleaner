@@ -56,11 +56,11 @@ final class Analysis {
     var isDeleting = false
     var deletionFailures: [String] = []
     private(set) var lastCleanup: CleanupReport?
-    /// The scanned volume as it is now; refreshed after every cleanup.
+    /// The scanned volume as it is now; refreshed together with the sidebar.
     private(set) var volume: Volume?
     /// Bytes this scan moved to the Trash: still used on the volume, but gone from the tree.
     private(set) var trashedBytes: Int64 = 0
-    /// Lets the rest of the app refresh free space after files are removed or restored.
+    /// Refreshes free space everywhere, this scan included, after files are removed or restored.
     var onSpaceChanged: (() -> Void)?
 
     init(target: ScanTarget, root: FileNode, unreadableCount: Int, duration: TimeInterval) {
@@ -225,7 +225,7 @@ final class Analysis {
         selection = []
         highlighted = nil
         revision += 1
-        spaceChanged()
+        onSpaceChanged?()
     }
 
     /// Moves the last cleanup's items back from the Trash.
@@ -254,7 +254,7 @@ final class Analysis {
         lastCleanup = nil
         deletionFailures = failures
         revision += 1
-        spaceChanged()
+        onSpaceChanged?()
     }
 
     func dismissCleanupReport() {
@@ -265,14 +265,13 @@ final class Analysis {
     func trashWasEmptied() {
         trashedBytes = 0
         if lastCleanup?.movedToTrash == true { lastCleanup = nil }
-        spaceChanged()
+        onSpaceChanged?()
     }
 
-    private func spaceChanged() {
-        if let current = volume {
-            volume = Volume.mounted().first { $0.url == current.url } ?? current
-        }
-        onSpaceChanged?()
+    /// Takes over the volume's current capacity, so the header and the sidebar always agree.
+    func updateVolume(from volumes: [Volume]) {
+        guard let url = volume?.url, let current = volumes.first(where: { $0.url == url }) else { return }
+        volume = current
     }
 
     /// For each URL, where it went in the Trash (nil when deleted immediately) or the error.

@@ -90,9 +90,11 @@ final class AppModel {
         activeScan?.target.path == path
     }
 
-    /// Re-reads volumes and access after the app comes back to the front.
+    /// Re-reads volumes and access: when the app comes back to the front, a scan finishes, or
+    /// files are removed.
     func refresh() {
         volumes = Volume.mounted()
+        finishedScans.values.forEach { $0.updateVolume(from: volumes) }
         hasFullDiskAccess = FullDiskAccess.isGranted
     }
 
@@ -185,6 +187,7 @@ final class AppModel {
                 analysis.onSpaceChanged = refreshHandler
                 finishedScans[target.path] = analysis
                 activeScan = nil
+                refresh()
             } catch is CancellationError {
                 // `cancelScan` already cleared the session.
             } catch {

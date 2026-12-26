@@ -71,7 +71,7 @@ public enum DiskScanner {
 
         let root = FileNode(rootPath: path, kind: .directory)
         let pool = WorkStack([DirectoryJob(node: root, path: path)])
-        let hardLinks = HardLinkRegistry()
+        let sharedData = SharedDataRegistry()
         let canceled = Flag()
 
         WorkStack<DirectoryJob>.runWorkers(count: options.workerCount) { _ in
@@ -83,7 +83,7 @@ public enum DiskScanner {
                     pool.stop()
                     break
                 }
-                let subdirectories = reader.read(job, progress: progress, hardLinks: hardLinks)
+                let subdirectories = reader.read(job, progress: progress, sharedData: sharedData)
                 pool.complete(spawning: subdirectories)
             }
         }
@@ -105,12 +105,19 @@ private final class Flag: Sendable {
     func set() { value.withLock { $0 = true } }
 }
 
-/// File IDs of hard-linked files already counted, so each inode's space is counted once.
-private final class HardLinkRegistry: Sendable {
-    private let seen = OSAllocatedUnfairLock(initialState: Set<UInt64>())
+/// Data already counted that several directory entries share: hard links of one file, and
+/// APFS clones, which are separate files on the same blocks. Without this, the total can
+/// exceed the size of the disk.
+private final class SharedDataRegistry: Sendable {
+    private let fileIDs = OSAllocatedUnfairLock(initialState: Set<UInt64>())
+    private let cloneIDs = IDBitmap()
 
     func isFirstLink(_ fileID: UInt64) -> Bool {
-        seen.withLock { $0.insert(fileID).inserted }
+        fileIDs.withLock { $0.insert(fileID).inserted }
+    }
+
+    func isFirstClone(_ cloneID: UInt64) -> Bool {
+        cloneIDs.insert(cloneID)
     }
 }
 
@@ -130,6 +137,8 @@ private struct DirectoryReader {
         request.commonattr = Attr.returned | Attr.error | Attr.name | Attr.objectType | Attr.fileID
         request.dirattr = Attr.mountStatus
         request.fileattr = Attr.linkCount | Attr.allocatedSize
+        // Other clone attributes slow the whole scan down; `sharesBlocks` reads one when needed.
+        request.forkattr = Attr.cloneID
     }
 
     func deallocate() {
@@ -137,7 +146,7 @@ private struct DirectoryReader {
     }
 
     /// Lists one directory, attaches its children to `job.node`, and returns jobs for subdirectories.
-    mutating func read(_ job: DirectoryJob, progress: ScanProgress, hardLinks: HardLinkRegistry) -> [DirectoryJob] {
+    mutating func read(_ job: DirectoryJob, progress: ScanProgress, sharedData: SharedDataRegistry) -> [DirectoryJob] {
         let descriptor = open(job.path, O_RDONLY | O_DIRECTORY | O_CLOEXEC)
         guard descriptor >= 0 else {
             job.node.isUnreadable = true
@@ -153,7 +162,7 @@ private struct DirectoryReader {
         let basePath = job.path.hasSuffix("/") ? job.path : job.path + "/"
 
         while true {
-            let count = getattrlistbulk(descriptor, &request, buffer, Self.bufferSize, 0)
+            let count = getattrlistbulk(descriptor, &request, buffer, Self.bufferSize, UInt64(FSOPT_ATTR_CMN_EXTENDED))
             if count < 0 {
                 job.node.isUnreadable = true
                 progress.recordUnreadable()
@@ -180,11 +189,9 @@ private struct DirectoryReader {
                         subdirectories.append(DirectoryJob(node: child, path: path))
                     }
                 case .file, .symlink, .other:
-                    var size = parsed.allocatedSize
-                    // Other links of a hard-linked file free no space when deleted.
-                    if parsed.linkCount > 1, let fileID = parsed.fileID, !hardLinks.isFirstLink(fileID) {
-                        size = 0
-                    }
+                    // Other links or clones of a file take no extra space.
+                    let isDuplicate = isAlreadyCounted(parsed, in: descriptor, sharedData: sharedData)
+                    let size = isDuplicate ? 0 : parsed.allocatedSize
                     children.append(FileNode(name: parsed.name, kind: parsed.kind, size: size, parent: job.node))
                     fileCount += 1
                     byteCount += size
@@ -196,11 +203,35 @@ private struct DirectoryReader {
         progress.recordDirectory(path: job.path, files: fileCount, bytes: byteCount)
         return subdirectories
     }
+
+    private func isAlreadyCounted(_ entry: Entry, in directory: Int32, sharedData: SharedDataRegistry) -> Bool {
+        if entry.linkCount > 1, let fileID = entry.fileID, !sharedData.isFirstLink(fileID) { return true }
+        // A clone gets a new ID once its data changes, but some system files that share
+        // nothing also report equal IDs, so a repeated ID alone proves nothing.
+        guard let cloneID = entry.cloneID, !sharedData.isFirstClone(cloneID) else { return false }
+        return sharesBlocks(entry.name, in: directory)
+    }
+
+    private func sharesBlocks(_ name: String, in directory: Int32) -> Bool {
+        struct Reply {
+            var length: UInt32 = 0
+            var flags: (UInt32, UInt32) = (0, 0)
+        }
+        var request = attrlist()
+        request.bitmapcount = u_short(ATTR_BIT_MAP_COUNT)
+        request.forkattr = Attr.extendedFlags
+        var reply = Reply()
+        let options = UInt(FSOPT_ATTR_CMN_EXTENDED | FSOPT_NOFOLLOW)
+        guard getattrlistat(directory, name, &request, &reply, MemoryLayout<Reply>.size, options) == 0,
+              reply.length == MemoryLayout<Reply>.size
+        else { return false }
+        return reply.flags.0 & UInt32(EF_MAY_SHARE_BLOCKS) != 0
+    }
 }
 
 /// One record of a `getattrlistbulk` result. Field order follows getattrlist(2):
 /// returned-attributes set, error, name, then the remaining attributes by bit value
-/// (common, directory, file), each 4-byte aligned.
+/// (common, directory, file, extended common), each 4-byte aligned.
 private struct Entry {
     var name: String
     var kind: FileNode.Kind
@@ -208,6 +239,8 @@ private struct Entry {
     var isMountPoint = false
     var linkCount: UInt32 = 1
     var allocatedSize: Int64 = 0
+    /// Same for all files that are full clones of each other.
+    var cloneID: UInt64?
 
     init?(at start: UnsafeRawPointer) {
         var field = start + MemoryLayout<UInt32>.size
@@ -255,6 +288,11 @@ private struct Entry {
 
         if returned.fileattr & Attr.allocatedSize != 0 {
             allocatedSize = field.loadUnaligned(as: off_t.self)
+            field += MemoryLayout<off_t>.size
+        }
+
+        if returned.forkattr & Attr.cloneID != 0 {
+            cloneID = field.loadUnaligned(as: UInt64.self)
         }
     }
 }
@@ -268,4 +306,6 @@ private enum Attr {
     static let mountStatus = attrgroup_t(truncatingIfNeeded: ATTR_DIR_MOUNTSTATUS)
     static let linkCount = attrgroup_t(truncatingIfNeeded: ATTR_FILE_LINKCOUNT)
     static let allocatedSize = attrgroup_t(truncatingIfNeeded: ATTR_FILE_ALLOCSIZE)
+    static let cloneID = attrgroup_t(truncatingIfNeeded: ATTR_CMNEXT_CLONEID)
+    static let extendedFlags = attrgroup_t(truncatingIfNeeded: ATTR_CMNEXT_EXT_FLAGS)
 }

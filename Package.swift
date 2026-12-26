@@ -23,5 +23,9 @@ let package = Package(
             name: "DiskCleanerCoreTests",
             dependencies: ["DiskCleanerCore"]
         ),
+        .testTarget(
+            name: "DiskCleanerTests",
+            dependencies: ["DiskCleaner", "DiskCleanerCore"]
+        ),
     ]
 )

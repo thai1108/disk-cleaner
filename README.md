@@ -4,7 +4,7 @@ A disk space analyzer and cleaner for macOS: scan a disk or folder, see what tak
 
 ## Features
 
-- Fast parallel scanner built on `getattrlistbulk(2)`; reports on-disk (allocated) sizes, counts hard links once, never follows symlinks or crosses into other volumes.
+- Fast parallel scanner built on `getattrlistbulk(2)`; reports on-disk (allocated) sizes, counts hard links and APFS clones once, never follows symlinks or crosses into other volumes.
 - Sidebar with every disk and scanned folder; results stay available for the session, so switching locations never loses a scan.
 - Size bar of the focused folder split into its largest items, and a list where each folder's bar shows what is inside it. Hover to highlight, click to open a folder.
 - Open a subfolder with double-click, Return or the › button; hover a row for Quick Look (Space) and Open/Reveal in Finder; right-click for Copy Path and more.

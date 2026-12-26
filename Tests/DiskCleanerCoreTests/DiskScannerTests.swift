@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import Testing
 @testable import DiskCleanerCore
@@ -20,6 +21,14 @@ import Testing
             let file = url.appendingPathComponent(relativePath)
             try FileManager.default.createDirectory(at: file.deletingLastPathComponent(), withIntermediateDirectories: true)
             try Data(repeating: 0xAB, count: bytes).write(to: file)
+        }
+
+        /// Fails on file systems without clones, unlike `FileManager.copyItem`, which would copy.
+        func clone(_ source: String, to destination: String) throws {
+            let from = url.appendingPathComponent(source).path
+            guard clonefile(from, url.appendingPathComponent(destination).path, 0) == 0 else {
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
         }
 
         func allocatedSize(_ relativePath: String) throws -> Int64 {
@@ -61,6 +70,53 @@ import Testing
 
         #expect(root.size == (try sandbox.allocatedSize("original.bin")))
         #expect(root.fileCount == 2)
+    }
+
+    /// Like Chrome's code-sign copies or `cp -c`: many files, one set of blocks on disk.
+    @Test func countsClonedFilesOnce() throws {
+        let sandbox = try Sandbox()
+        try sandbox.write("original/data.bin", bytes: 500_000)
+        for index in 1...3 {
+            try sandbox.clone("original", to: "clone\(index)")
+        }
+
+        let progress = ScanProgress()
+        let root = try DiskScanner.scanBlocking(path: sandbox.url.path, progress: progress)
+
+        let expected = try sandbox.allocatedSize("original/data.bin")
+        #expect(root.size == expected)
+        #expect(progress.bytesScanned == expected)
+        #expect(root.fileCount == 4)
+    }
+
+    @Test func countsCloneAgainOnceItsDataDiverged() throws {
+        let sandbox = try Sandbox()
+        try sandbox.write("original.bin", bytes: 500_000)
+        try sandbox.clone("original.bin", to: "changed.bin")
+        let handle = try FileHandle(forWritingTo: sandbox.url.appendingPathComponent("changed.bin"))
+        try handle.write(contentsOf: Data(repeating: 0xCD, count: 500_000))
+        try handle.synchronize()
+        try handle.close()
+
+        let root = try DiskScanner.scanBlocking(path: sandbox.url.path)
+
+        let expected = try sandbox.allocatedSize("original.bin") + sandbox.allocatedSize("changed.bin")
+        #expect(root.size == expected)
+    }
+
+    @Test func countsFileThatIsBothHardLinkedAndClonedOnce() throws {
+        let sandbox = try Sandbox()
+        try sandbox.write("original.bin", bytes: 500_000)
+        try sandbox.clone("original.bin", to: "clone.bin")
+        try FileManager.default.linkItem(
+            at: sandbox.url.appendingPathComponent("clone.bin"),
+            to: sandbox.url.appendingPathComponent("link.bin")
+        )
+
+        let root = try DiskScanner.scanBlocking(path: sandbox.url.path)
+
+        #expect(root.size == (try sandbox.allocatedSize("original.bin")))
+        #expect(root.fileCount == 3)
     }
 
     @Test func doesNotFollowSymlinks() throws {
